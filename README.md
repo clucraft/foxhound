@@ -47,6 +47,33 @@ you play: for about a minute each the picture runs at a few frames a second and 
 Every pipeline is written down; from the second start on the launcher compiles them all on the loading screen.
 The list cannot be shipped: it is made from your copy of the title.
 
+### Keyboard and mouse
+
+No controller is needed. The keyboard and the mouse drive the game's controller as the controls file
+`%LOCALAPPDATA%\foxhound\input.toml` says. Open it with **Controls** in the launcher, or while playing with F1,
+then **Keyboard and mouse...**. Saved changes apply at once, also while the game runs. The defaults:
+
+| Keyboard and mouse | Controller |
+|---|---|
+| Mouse | right stick (looking around) |
+| W A S D | left stick |
+| Left / right mouse button | right / left trigger |
+| Enter or Space, Backspace, X, Y | A, B, X, Y |
+| Q / E, Z / C | bumpers, triggers |
+| F / H or the middle mouse button | left / right stick click |
+| arrows, Esc, Tab | D-pad, Menu, View |
+| I J K L | right stick |
+| F4 | lets the cursor go, and catches it again |
+
+Any key, mouse button or wheel direction can go on any control, several keys on one control, and a "walk" key
+that holds the left stick part way. While the game window is in front the cursor is hidden and held in it; it
+is let go when another window comes in front (F1 too). The game itself only knows a controller, so mouse
+movement becomes right-stick movement: turning is as fast as the game's fastest stick turn at most, and the
+game's hints show controller buttons. The file's `[mouse]` table sets sensitivity, up/down speed, inverted Y,
+the stick dead zone the mouse starts past, a response curve and smoothing; each is explained in the file. A
+real controller works beside all of this. `victory.exe input` prints where the file is (it writes the defaults
+there if there is none) and what each key does, or the mistake in it.
+
 ### Build it yourself instead
 
 You need about 30 minutes and 10 GB of free disk space.
@@ -199,6 +226,9 @@ fast cores and a large cache matters more than the GPU. Reports from the first p
 **I have an AMD card.** It runs, but this fork's choices are made for NVIDIA cards. Try
 [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), which is tuned on AMD cards.
 
+**Can I play with keyboard and mouse?** Yes: the mouse looks around, WASD moves, and every key and mouse button
+can be set in a file. See *Keyboard and mouse* above.
+
 **Does the game save?** Yes. Saves are in `%LOCALAPPDATA%\victory\data` and are kept between builds.
 
 **Is this safe to run?** The release's two programs are built from this source by `scripts\build-launcher.ps1
@@ -337,6 +367,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `VICTORY_INPUT` | not set | the keyboard and mouse controls file (not set: `%LOCALAPPDATA%\foxhound\input.toml`) |
 
 ## How it works, and the findings
 

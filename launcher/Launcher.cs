@@ -10,10 +10,13 @@
 //  - starts the title, makes its window what "Display" says, and stays in the background:
 //    F1 while playing opens the settings (each marked "at once" or "after restart"), with
 //    "Restart the game" and "Quit the game";
-//  - makes a desktop shortcut on the first start.
+//  - makes a desktop shortcut on the first start;
+//  - opens the keyboard and mouse controls file in Notepad ("Controls", and in the F1 menu);
+//    the layer reads it again when it is saved, also while playing.
 //
 // It only starts victory.exe (beside it) with environment switches; nothing of the title is in
 // it. Settings: %LOCALAPPDATA%\foxhound\launcher.ini. Logs: %LOCALAPPDATA%\foxhound\logs.
+// Controls: %LOCALAPPDATA%\foxhound\input.toml (written by "victory.exe input").
 //
 // Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
 // Windows 10/11 has (C# 5: no newer syntax here).
@@ -273,6 +276,9 @@ namespace Foxhound
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
+
+        // Keys, mouse buttons and mouse look; where the layer reads them when VICTORY_INPUT is not set.
+        public static readonly string ControlsFile = Path.Combine(Store.Dir, "input.toml");
 
         public static bool DiagThere() { return File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "victory-diag.exe")); }
 
@@ -561,7 +567,7 @@ namespace Foxhound
     {
         readonly OptionsPanel panel;
         readonly Label waiting;
-        public event Action Back, Restart, Quit;
+        public event Action Back, Restart, Quit, EditControls;
         public event Action<Opt> Changed;
 
         public MenuForm(Store store, Card card)
@@ -585,7 +591,12 @@ namespace Foxhound
             waiting.Location = new Point(30, 88 + panel.Height + 2);
             Label other = Theme.Label("Game folder, Streamline folder and further switches: in the launcher window, after quitting.", Theme.Small, Theme.Dim);
             other.Location = new Point(30, 88 + panel.Height + 22);
-            int by = 88 + panel.Height + 52;
+            Button controls = Theme.Button("Keyboard and mouse...", false);
+            controls.Location = new Point(28, 88 + panel.Height + 48); controls.Width = 190;
+            controls.Click += delegate { if (EditControls != null) EditControls(); };
+            Label controlsNote = Theme.Label("Keys, mouse buttons and mouse look, in Notepad. Saved changes apply at once.", Theme.Small, Theme.Dim);
+            controlsNote.Location = new Point(230, 88 + panel.Height + 57);
+            int by = 88 + panel.Height + 98;
             Button back = Theme.Button("Back to the game", true);
             back.Location = new Point(28, by); back.Width = 190;
             back.Click += delegate { if (Back != null) Back(); };
@@ -601,7 +612,7 @@ namespace Foxhound
             {
                 if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
             };
-            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, restart, quit });
+            Controls.AddRange(new Control[] { head, note, panel, waiting, other, controls, controlsNote, back, restart, quit });
             ClientSize = new Size(680, by + 34 + 26);
             KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Escape && Back != null) Back(); };
             Paint += delegate(object sender, PaintEventArgs e)
@@ -706,18 +717,25 @@ namespace Foxhound
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
             y += 38;
             Button play = Theme.Button("Play", true);
-            play.Location = new Point(x, y); play.Size = new Size(210, 40);
+            play.Location = new Point(x, y); play.Size = new Size(170, 40);
             play.Click += delegate { Play(); };
-            Button shortcut = Theme.Button("Desktop shortcut", false);
-            shortcut.Location = new Point(x + 224, y + 3); shortcut.Width = 130;
+            Button controls = Theme.Button("Controls", false);
+            controls.Location = new Point(x + 180, y + 3); controls.Width = 104;
+            controls.Click += delegate
+            {
+                string error = OpenControls();
+                status.Text = error ?? "The controls are open in Notepad: keys, mouse buttons and mouse look. Saved changes apply at once, also while playing.";
+            };
+            Button shortcut = Theme.Button("Shortcut", false);
+            shortcut.Location = new Point(x + 294, y + 3); shortcut.Width = 100;
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             Button logs = Theme.Button("Logs", false);
-            logs.Location = new Point(x + 364, y + 3); logs.Width = 100;
+            logs.Location = new Point(x + 404, y + 3); logs.Width = 90;
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             Button quit = Theme.Button("Close", false);
-            quit.Location = new Point(x + 474, y + 3); quit.Width = 126;
+            quit.Location = new Point(x + 504, y + 3); quit.Width = 96;
             quit.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { head, sub, panel, extraLabel, extraBox, status, play, shortcut, logs, quit });
+            Controls.AddRange(new Control[] { head, sub, panel, extraLabel, extraBox, status, play, controls, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -853,6 +871,32 @@ namespace Foxhound
                 ShowPaths();
                 panel.Fill();
             }
+        }
+
+        // The controls file in Notepad; victory.exe writes the defaults there first if there is
+        // none. Null, or what went wrong.
+        string OpenControls()
+        {
+            try
+            {
+                if (!File.Exists(Settings.ControlsFile))
+                {
+                    if (!File.Exists(Victory)) return "victory.exe is not beside this launcher.";
+                    using (Process p = new Process())
+                    {
+                        p.StartInfo = Info(Victory, "input", here, new Dictionary<string, string>());
+                        p.ErrorDataReceived += delegate { };
+                        p.Start();
+                        p.BeginErrorReadLine();
+                        p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(10000);
+                    }
+                }
+                if (!File.Exists(Settings.ControlsFile)) return "The controls file could not be made (" + Settings.ControlsFile + ").";
+                Process.Start("notepad.exe", "\"" + Settings.ControlsFile + "\"");
+                return null;
+            }
+            catch (Exception e) { return "The controls file could not be opened: " + e.Message; }
         }
 
         bool MakeShortcut()
@@ -1208,6 +1252,13 @@ namespace Foxhound
                 };
                 menu.Restart += delegate { RestartGame(); };
                 menu.Quit += delegate { quitting = true; EndGame(); };
+                // The menu stays on top of everything: out of Notepad's way.
+                menu.EditControls += delegate
+                {
+                    menu.Hide();
+                    string error = OpenControls();
+                    if (error != null) MessageBox.Show(error, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                };
             }
             menu.Refill();
             PlaceMenu();

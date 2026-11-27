@@ -1,21 +1,26 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! (host slots 0-3); the keyboard and the mouse drive one stand-in gamepad
+//! as the player's controls file says ([`controls`]: keys and mouse buttons
+//! to pad buttons, mouse movement to the right stick). The keyboard is a
+//! device of its own too. A poll thread turns host state into readings (a
+//! new one per change) and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod controls;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+use controls::{Bindings, Controls, MouseInput};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -61,8 +66,10 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
+/// The stock keys of the stand-in gamepad (virtual key, button), as the
+/// controls file's defaults have them (sticks W/A/S/D and I/J/K/L, triggers
+/// Z and C). Scripted keys (`VICTORY_KEYS`) press a real first pad's buttons
+/// by this table; the stand-in itself follows the controls file.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
@@ -111,36 +118,25 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// What the mouse did since the last call. With `capture`, while the
+    /// title's window is in front, the cursor is hidden and held there.
+    fn mouse(&mut self, capture: bool) -> MouseInput;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+/// The cursor is hidden over the title's window (the mouse looks around);
+/// the window procedure (`lifecycle`) asks.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn cursor_hidden() -> bool {
+    CURSOR_HIDDEN.load(Ordering::Relaxed)
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
-    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    use controls::further;
     PadState {
         buttons: a.buttons | b.buttons,
         left_trigger: further(a.left_trigger, b.left_trigger),
@@ -361,6 +357,10 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// The keyboard and the mouse as a pad.
+    controls: Mutex<Controls>,
+    /// The controls file, read again when it changes (none in tests).
+    watch: Mutex<Option<controls::Watch>>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -384,7 +384,12 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+    fn new(
+        source: Box<dyn Source>,
+        one_pad: bool,
+        bindings: Bindings,
+        watch: Option<controls::Watch>,
+    ) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -393,6 +398,8 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            controls: Mutex::new(Controls::new(bindings)),
+            watch: Mutex::new(watch),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -411,9 +418,11 @@ impl Hub {
         }
     }
 
-    /// A hub over the host's input, polled from now on.
+    /// A hub over the host's input and the player's controls file, polled
+    /// from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let (bindings, watch) = controls::load();
+        let hub = Hub::new(source, one_pad(), bindings, watch);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -430,12 +439,18 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        if let Some(bindings) = lock(&self.watch).as_mut().and_then(controls::Watch::changed) {
+            lock(&self.controls).set(bindings);
+        }
+        let capture = lock(&self.controls).capture();
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            (pads, keys, source.mouse(capture))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let stand_in = lock(&self.controls).pad(&keys, &mouse, now());
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, stand_in);
         self.deliver(events);
     }
 
@@ -481,11 +496,12 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        stand_in: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +510,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -560,6 +576,9 @@ fn host() -> Box<dyn Source> {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             Vec::new()
+        }
+        fn mouse(&mut self, _: bool) -> MouseInput {
+            MouseInput::default()
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
@@ -1114,11 +1133,13 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// Host input: XInput pads, the keyboard while our process has focus.
+/// Host input: XInput pads, the keyboard while our process has focus, the
+/// mouse while the title's window is in front.
 #[cfg(windows)]
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1132,7 +1153,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        ClipCursor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
+        PostMessageW, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
@@ -1177,6 +1199,59 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The cursor is hidden and held in the title's window.
+        caught: bool,
+        /// Wheel movement short of a notch (high-resolution wheels).
+        wheel_rest: i32,
+    }
+
+    /// Mouse buttons as virtual keys: left, right, middle, 4 and 5.
+    const MOUSE_BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+    /// What one notch of the wheel reports.
+    const WHEEL_DELTA: i32 = 120;
+
+    impl Host {
+        /// Hides the cursor and holds it at the middle of `window` while
+        /// `on` (again each poll: other programs may free it); lets it go
+        /// once when no longer.
+        fn catch(&mut self, window: HWND, on: bool) {
+            if on {
+                let mut r = RECT::default();
+                // SAFETY: plain queries on a window of ours; a clip in
+                // screen coordinates.
+                unsafe {
+                    if GetWindowRect(window, &mut r) != 0 {
+                        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                        let clip = RECT { left: x - 4, top: y - 4, right: x + 4, bottom: y + 4 };
+                        ClipCursor(&clip);
+                    }
+                }
+                if !self.caught {
+                    self.caught = true;
+                    CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+                    show_cursor_change(window);
+                    tracing::info!("mouse caught: it looks around (the toggle key in the controls file lets it go)");
+                }
+            } else if self.caught {
+                self.caught = false;
+                CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                // SAFETY: frees the cursor.
+                unsafe { ClipCursor(std::ptr::null()) };
+                show_cursor_change(window);
+                tracing::info!("mouse let go");
+            }
+        }
+    }
+
+    /// Has the window's own thread set the cursor again (it hides it while
+    /// caught, `lifecycle`), as when the mouse moves over it.
+    fn show_cursor_change(window: HWND) {
+        if window.is_null() {
+            return;
+        }
+        let lparam = (WM_MOUSEMOVE << 16 | HTCLIENT) as isize;
+        // SAFETY: a message to a window of ours.
+        unsafe { PostMessageW(window, WM_SETCURSOR, window as usize, lparam) };
     }
 
     impl Source for Host {
@@ -1229,6 +1304,33 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn mouse(&mut self, capture: bool) -> MouseInput {
+            raw::start();
+            let (dx, dy, wheel) = raw::take();
+            let window = crate::modules::lifecycle::main_window();
+            // SAFETY: a plain query.
+            let front = !window.is_null() && unsafe { GetForegroundWindow() } == window;
+            self.catch(window, capture && front);
+            if !front {
+                self.wheel_rest = 0;
+                return MouseInput::default();
+            }
+            self.wheel_rest += wheel;
+            let notches = self.wheel_rest / WHEEL_DELTA;
+            self.wheel_rest %= WHEEL_DELTA;
+            MouseInput {
+                front,
+                dx,
+                dy,
+                wheel: notches,
+                buttons: MOUSE_BUTTONS
+                    .into_iter()
+                    // SAFETY: plain queries (the buttons as they are, not as swapped).
+                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    .collect(),
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1393,6 +1495,181 @@ mod host {
         }
     }
 
+    /// The mouse's own movement, from raw input: counts as the device
+    /// reports them (no pointer acceleration), also while the cursor is held
+    /// still. A thread of ours owns a message-only window that receives them.
+    mod raw {
+        use std::sync::Once;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+            RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+            RegisterClassW, WM_INPUT, WNDCLASSW,
+        };
+        use windows_sys::core::w;
+
+        static DX: AtomicI32 = AtomicI32::new(0);
+        static DY: AtomicI32 = AtomicI32::new(0);
+        static WHEEL: AtomicI32 = AtomicI32::new(0);
+        /// `usButtonFlags`: the wheel turned (`usButtonData` says how far).
+        const RI_MOUSE_WHEEL: u16 = 0x0400;
+
+        /// Starts the thread, once.
+        pub(super) fn start() {
+            static STARTED: Once = Once::new();
+            STARTED.call_once(|| {
+                let spawned = std::thread::Builder::new()
+                    .name("victory-mouse".into())
+                    .spawn(run);
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "no mouse movement: its thread did not start");
+                }
+            });
+        }
+
+        /// Movement (right and down positive) and wheel since the last call.
+        pub(super) fn take() -> (i32, i32, i32) {
+            (
+                DX.swap(0, Ordering::Relaxed),
+                DY.swap(0, Ordering::Relaxed),
+                WHEEL.swap(0, Ordering::Relaxed),
+            )
+        }
+
+        fn run() {
+            let fail = |what: &str| {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "no mouse movement: {what} failed");
+            };
+            // SAFETY: a window class and a message-only window of this
+            // thread, registered for the mouse's raw input; its messages
+            // are pumped here for as long as the process lives.
+            unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class = w!("victory.mouse");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(procedure),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                if RegisterClassW(&wc) == 0 {
+                    return fail("RegisterClassW");
+                }
+                let null = std::ptr::null_mut();
+                let hwnd = CreateWindowExW(
+                    0,
+                    class,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null,
+                    instance,
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    return fail("CreateWindowExW");
+                }
+                // Generic desktop page, mouse; a message-only window is
+                // never in front, so its input comes as a sink's.
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 2,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                };
+                if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    return fail("RegisterRawInputDevices");
+                }
+                tracing::info!("mouse movement: raw input");
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null, 0, 0) > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        extern "system" fn procedure(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_INPUT {
+                let mut input = RAWINPUT::default();
+                let mut size = size_of::<RAWINPUT>() as u32;
+                // SAFETY: the message's handle; room for one mouse's input.
+                let got = unsafe {
+                    GetRawInputData(
+                        lparam as HRAWINPUT,
+                        RID_INPUT,
+                        (&raw mut input).cast(),
+                        &mut size,
+                        size_of::<RAWINPUTHEADER>() as u32,
+                    )
+                };
+                if got != u32::MAX && input.header.dwType == RIM_TYPEMOUSE {
+                    // SAFETY: a mouse's input, as the header says.
+                    let mouse = unsafe { input.data.mouse };
+                    // Absolute positions (tablets, remote desktops) are not
+                    // movement.
+                    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                        DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+                        DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+                    }
+                    // SAFETY: both views of the union are plain integers.
+                    let buttons = unsafe { mouse.Anonymous.Anonymous };
+                    if buttons.usButtonFlags & RI_MOUSE_WHEEL != 0 {
+                        let turned = buttons.usButtonData as i16;
+                        WHEEL.fetch_add(i32::from(turned), Ordering::Relaxed);
+                    }
+                }
+            }
+            // SAFETY: the default procedure, as the system would call it (it
+            // also frees raw input's buffer).
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        /// Raw input reaches the thread: a relative move sent as input is
+        /// counted as it was sent. Moves the real cursor a few pixels and
+        /// back, so not run by default (`cargo test -- --ignored`).
+        #[test]
+        #[ignore = "moves the real mouse cursor"]
+        fn sent_mouse_movement_arrives() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+            };
+            let send = |dx: i32, dy: i32| {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT { dx, dy, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
+                    },
+                };
+                // SAFETY: one input, as sized.
+                assert_eq!(unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) }, 1);
+            };
+            start();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            take();
+            send(7, -5);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (dx, dy, _) = take();
+            send(-7, 5);
+            assert_eq!((dx, dy), (7, -5));
+        }
+    }
+
     #[test]
     fn host_pads_convert_to_console_pads() {
         let pad = XINPUT_GAMEPAD {
@@ -1430,6 +1707,10 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        /// Buttons stay; movement and wheel are taken by a poll.
+        mouse: MouseInput,
+        /// What the last poll asked of the cursor.
+        capture: bool,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1442,6 +1723,14 @@ mod tests {
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
         }
+        fn mouse(&mut self, capture: bool) -> MouseInput {
+            let mut host = self.0.lock().unwrap();
+            host.capture = capture;
+            let m = &mut host.mouse;
+            let taken = m.clone();
+            (m.dx, m.dy, m.wheel) = (0, 0, 0);
+            taken
+        }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
@@ -1453,7 +1742,8 @@ mod tests {
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
+        let source = Box::new(Fake(Arc::clone(&host)));
+        let hub = Hub::new(source, one_pad, Bindings::default(), None);
         hub.poll();
         (hub, host)
     }
@@ -1702,6 +1992,28 @@ mod tests {
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);
         assert!(!hub.state().slots[2].connected);
+    }
+
+    #[test]
+    fn the_mouse_looks_and_clicks_through_the_one_pad() {
+        let (hub, host) = fake_with(true);
+        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => unreachable!(),
+        };
+        assert!(host.lock().unwrap().capture, "mouse look asks for the cursor");
+        host.lock().unwrap().mouse = MouseInput { front: true, ..Default::default() };
+        hub.poll();
+        host.lock().unwrap().mouse =
+            MouseInput { front: true, dx: 80, buttons: vec![0x01], ..Default::default() };
+        hub.poll();
+        let p = pad(hub);
+        assert!(p.right_x > 0.0 && p.right_y == 0.0, "{p:?}");
+        assert_eq!(p.right_trigger, 1.0, "the left button is the right trigger");
+        // Another window in front: the mouse is not the title's.
+        host.lock().unwrap().mouse.front = false;
+        hub.poll();
+        assert_eq!(pad(hub), PadState::default());
     }
 
     #[test]

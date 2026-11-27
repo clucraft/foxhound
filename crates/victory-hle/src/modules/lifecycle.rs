@@ -96,6 +96,23 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// The title's first top-level window (its picture): the mouse is caught in
+/// it while it is in front (`gameinput`). Cleared when it goes.
+static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's window, or null before it has one.
+pub(crate) fn main_window() -> HWND {
+    MAIN_WINDOW.load(Ordering::Relaxed) as HWND
+}
+
+/// Hooks a window the title made; the first top-level one is its main.
+fn made(hwnd: HWND, parent: HWND) {
+    hook(hwnd);
+    if !hwnd.is_null() && parent.is_null() {
+        let _ = MAIN_WINDOW.compare_exchange(0, hwnd as usize, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -117,7 +134,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    made(hwnd, parent);
     hwnd
 }
 
@@ -143,7 +160,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    made(hwnd, parent);
     hwnd
 }
 
@@ -261,11 +278,27 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // While the mouse looks around (`gameinput`) no cursor shows over the
+    // picture. A class without a cursor of its own gets the arrow back.
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT {
+        // SAFETY: plain calls on this thread's window.
+        unsafe {
+            if crate::modules::gameinput::cursor_hidden() {
+                wm::SetCursor(std::ptr::null_mut());
+                return 1;
+            }
+            if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
+                wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                return 1;
+            }
+        }
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            let _ = MAIN_WINDOW.compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)

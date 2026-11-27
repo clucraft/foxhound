@@ -153,6 +153,10 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Show the keyboard and mouse controls file (`VICTORY_INPUT`, else
+    /// %LOCALAPPDATA%\foxhound\input.toml), writing the defaults there if
+    /// there is none, and check it: what each key does, or the mistake.
+    Input,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -248,6 +252,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::Input => show_controls(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output
@@ -291,6 +296,20 @@ fn show_config() -> Result<()> {
             println!("POLICY VIOLATION: {e}");
         }
     }
+    Ok(())
+}
+
+fn show_controls() -> Result<()> {
+    use victory_hle::modules::gameinput::controls;
+    let path = controls::file()
+        .ok_or_else(|| anyhow::anyhow!("no controls file: neither VICTORY_INPUT nor LOCALAPPDATA is set"))?;
+    if controls::ensure_file(&path)? {
+        println!("written with the defaults: {}", path.display());
+    } else {
+        println!("{}", path.display());
+    }
+    let summary = controls::check(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("{summary}");
     Ok(())
 }
 

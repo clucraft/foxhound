@@ -53,9 +53,27 @@ Frame rate       The title's own 30 fps / a 60 fps target (experimental).
 Process priority Normal / above normal / high.
 Further switches One NAME=value a line; see the repository's README.
 
+Keyboard and mouse
+------------------
+No controller is needed. "Controls" in the launcher (or F1 > "Keyboard and
+mouse..." while playing) opens the controls file in Notepad; saved changes
+apply at once. Defaults:
+  Mouse              right stick (looking around)
+  W A S D            left stick
+  Left/right button  right/left trigger
+  Enter or Space     A          Backspace  B         X, Y  X, Y
+  Q / E              bumpers    Z / C      triggers
+  F / H, middle btn  stick clicks
+  Arrows             D-pad      Esc        Menu      Tab   View
+  F4                 lets the cursor go, and catches it again
+The game only knows a controller: the mouse moves the right stick, and the
+game's hints show controller buttons. Sensitivity, inverted Y and the rest
+are explained in the file. A real controller works beside all of this.
+
 Where things are
 ----------------
 Settings   %LOCALAPPDATA%\foxhound\launcher.ini
+Controls   %LOCALAPPDATA%\foxhound\input.toml
 Logs       %LOCALAPPDATA%\foxhound\logs   (attach the newest to a bug report)
 Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
 Saves      %LOCALAPPDATA%\victory\data
